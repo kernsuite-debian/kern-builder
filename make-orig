@@ -1,0 +1,54 @@
+#!/bin/bash
+# Make an orig tarball from an upstream git tag, submodules included
+# (the KERN way, from the 13 Jan 2025 wsclean notes):
+#   recursive clone at the tag -> strip every .git* file -> <pkg>-<version>/ -> tar
+# Usage: make-orig <source-name> <version> <git-url> [tag|commit]   (tag defaults to <version>)
+#   XTENSOR="xtl xtensor ..." make-orig ...   also vendors those xtensor-stack libs at
+#   the exact commits pinned in external/aocommon/CMake/FetchXTensor.cmake, into
+#   external/xtensor-stack/<lib> (Launchpad builds offline; Ubuntu's xtensor 0.27
+#   has a different header layout than aocommon expects).
+#   EXTRA="<dir>|<git-url>|<commit> ..." also vendors other pinned FetchContent
+#   sources into <dir> (e.g. EveryBeam's own ska-sdp-func).
+#   EXCLUDE="<path> ..." drops paths from the orig (a +ds repack; list them in
+#   Files-Excluded in debian/copyright too).
+# Example: make-orig wsclean 3.8 https://gitlab.com/aroffringa/wsclean.git v3.8
+# Writes ~/Documents/kern/tarballs/resolute/<pkg>_<version>.orig.tar.gz
+# The tarball is reproducible: same tag -> same bytes (fixed mtime, owner, order).
+set -euo pipefail
+pkg=$1 ver=$2 url=$3 tag=${4:-$2}
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(dirname "$here")/tarballs/resolute/${pkg}_${ver}.orig.tar.gz
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+
+if [[ $tag =~ ^[0-9a-f]{7,40}$ ]]; then   # a commit (git snapshot), not a tag
+    git clone -q "$url" "$work/$pkg-$ver" && git -C "$work/$pkg-$ver" checkout -q "$tag"
+    git -C "$work/$pkg-$ver" submodule update -q --init --recursive
+else
+    git clone -q --recursive --depth 1 --shallow-submodules --branch "$tag" "$url" "$work/$pkg-$ver"
+fi
+cd "$work/$pkg-$ver"
+echo "### submodules:"; git submodule status --recursive | sed 's/^/    /'
+when=$(git log -1 --format=%cI)
+for e in ${EXTRA:-}; do
+    IFS='|' read -r d u c <<<"$e"; mkdir -p "$d"
+    git -C "$d" init -q && git -C "$d" fetch -q --depth 1 "$u" "$c" && git -C "$d" checkout -q FETCH_HEAD
+    echo "    vendored $d @ $c"
+done
+if [ -n "${XTENSOR:-}" ]; then
+    pins=external/aocommon/CMake/FetchXTensor.cmake
+    for lib in $XTENSOR; do
+        pin=$(sed -n "s/^ *set(${lib}_GIT_TAG \\(.*\\))$/\\1/p" "$pins")
+        [ -n "$pin" ] || { echo "!! no pin for $lib in $pins"; exit 1; }
+        d=external/xtensor-stack/$lib; mkdir -p "$d"
+        git -C "$d" init -q && git -C "$d" fetch -q --depth 1 "https://github.com/xtensor-stack/$lib.git" "$pin" \
+            && git -C "$d" checkout -q FETCH_HEAD
+        echo "    vendored $lib @ $pin"
+    done
+fi
+find . -name '.git*' -prune -exec rm -rf {} +
+for x in ${EXCLUDE:-}; do rm -rf "$x"; echo "    excluded $x"; done
+
+cd "$work"
+tar --sort=name --mtime="$when" --owner=0 --group=0 --numeric-owner -cf - "$pkg-$ver" \
+    | gzip -n9 > "$out"
+echo "### $out ($(du -h "$out" | cut -f1), $(tar tzf "$out" | wc -l) entries, tag $tag @ $when)"

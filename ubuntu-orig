@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Usage: ubuntu-orig <source-package> <upstream-version> <tarball-dir>
+
+Launchpad rejects a PPA upload whose orig tarball has the same name as one
+anywhere in the Ubuntu primary archive (any series, even the dev series) but
+different bytes. If Ubuntu has this upstream version, download its orig into
+<tarball-dir>, replacing ours (kept as *.local) when the bytes differ.
+Prints the Ubuntu version it came from, or nothing when Ubuntu doesn't have it.
+"""
+import hashlib, json, os, sys, urllib.request
+
+src, upver, outdir = sys.argv[1:4]
+API = "https://api.launchpad.net/1.0/ubuntu/+archive/primary"
+
+def get(url):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read()
+
+q = f"{API}?ws.op=getPublishedSources&source_name={src}&exact_match=true&ws.size=75"
+for e in json.loads(get(q))["entries"]:
+    ver = e["source_package_version"].split(":", 1)[-1]
+    if ver.rsplit("-", 1)[0] != upver or e["status"] not in ("Published", "Superseded", "Pending"):
+        continue
+    urls = json.loads(get(e["self_link"] + "?ws.op=sourceFileUrls"))
+    origs = [u for u in urls if os.path.basename(u).startswith(f"{src}_{upver}.orig.tar.")]
+    if not origs:
+        continue
+    url = origs[0]; name = os.path.basename(url); dest = os.path.join(outdir, name)
+    data = get(url)
+    # drop any local orig with this upstream version that isn't byte-identical
+    for f in os.listdir(outdir):
+        p = os.path.join(outdir, f)
+        if f.startswith(f"{src}_{upver}.orig.tar.") and not f.endswith(".local"):
+            if f == name and hashlib.sha256(open(p, "rb").read()).digest() == hashlib.sha256(data).digest():
+                print(e["source_package_version"]); sys.exit(0)
+            os.replace(p, p + ".local")
+            print(f"replaced local {f} (kept as {f}.local)", file=sys.stderr)
+    open(dest, "wb").write(data)
+    print(e["source_package_version"])
+    sys.exit(0)

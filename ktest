@@ -1,0 +1,49 @@
+#!/bin/bash
+# Usage: KTEST_MS=/path/to/test.ms ktest <noble|resolute> <source-pkg> [more...]
+# Example: KTEST_MS=~/ms/test.ms ktest resolute casacore-data casacore python-casacore
+#
+# Smoke-tests packages from a kbuild run in a *runtime-only* container:
+# plain Ubuntu + the KERN PPA, no compilers or build-deps. So a missing
+# runtime Depends: fails here, the same way it would on a user's machine.
+# Every package built in this run (results/<dist>/_repo) is installed, then
+# builder/tests/<source-pkg>.sh is run for each package named. The MS is
+# copied, so tests may write to it freely; the original is mounted read-only.
+set -euo pipefail
+dist=$1; shift
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+repo=$root/results/$dist/_repo
+case $dist in
+    noble)    ppa=kern-10 ;;
+    resolute) ppa=kern-11 ;;
+    *) echo "unknown dist $dist"; exit 1 ;;
+esac
+ls "$repo"/*.deb >/dev/null 2>&1 || { echo "no debs in $repo, run kbuild first"; exit 1; }
+
+msmount=(); [ -n "${KTEST_MS:-}" ] && msmount=(-v "$(cd "$KTEST_MS" && pwd):/ms-ro:ro")
+
+for pkg in "$@"; do
+    t=$here/tests/$pkg.sh
+    [ -f "$t" ] || { echo "!! no test for $pkg ($t)"; exit 1; }
+    log=$root/results/$dist/$pkg/test.log; mkdir -p "$(dirname "$log")"
+    out=$root/results/$dist/$pkg/out; rm -rf "$out"; mkdir -p "$out"   # tests may save results in /out
+    echo "### $pkg: testing on $dist"
+    docker run --rm -v "$repo:/repo:ro" -v "$here/tests:/tests:ro" -v "$out:/out" "${msmount[@]}" \
+        -e PPA="$ppa" "ubuntu:$dist" bash -c '
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+        echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80retries
+        sed -i "s/^Components: main.*/Components: main restricted universe multiverse/" \
+            /etc/apt/sources.list.d/ubuntu.sources
+        apt-get update -qq
+        if [ -n "$PPA" ]; then
+            apt-get install -y -qq --no-install-recommends software-properties-common gpg-agent >/dev/null
+            add-apt-repository -y ppa:kernsuite/$PPA >/dev/null; fi
+        mkdir /local && cp /repo/*.deb /local/
+        apt-get install -y --no-install-recommends /local/*.deb
+        if [ -d /ms-ro ]; then cp -a /ms-ro /tmp/test.ms; export MS=/tmp/test.ms; fi
+        echo "=== running /tests/'"$pkg"'.sh"
+        bash -ex /tests/'"$pkg"'.sh; chown -R '"$(id -u):$(id -g)"' /out' >"$log" 2>&1 \
+        || { tail -30 "$log"; echo "!! $pkg TEST FAILED, full log: $log"; exit 1; }
+    echo "### $pkg: PASS"
+done

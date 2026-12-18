@@ -1,0 +1,99 @@
+#!/bin/bash
+# Usage: kbuild <noble|resolute> <package-dir> [more package dirs, in dependency order]
+# Example: kbuild noble kern-10/meqtrees-timba kern-10/meqtrees-cattery kern-10/purr
+#
+# For each package: export a source package with gbp (unsigned), then build it
+# in a clean kern-builder:<dist> container. Debs built earlier in the same run
+# are fed to later packages, so timba -> cattery works without uploading first.
+# Results: ~/Documents/kern/results/<dist>/<package>/   Signing/dput stay manual.
+set -euo pipefail
+dist=$1; shift
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+results=$root/results/$dist
+repo=$results/_repo
+mkdir -p "$repo"
+
+case $dist in
+    noble)    ppa=kern-10 ;;
+    resolute) ppa=kern-11 ;;
+    *) echo "unknown dist $dist"; exit 1 ;;
+esac
+
+docker build -q --build-arg DIST="$dist" --build-arg PPA="$ppa" -t "kern-builder:$dist" "$here" >/dev/null
+
+for pkg in "$@"; do
+    pkg=$(cd "$pkg" && pwd); name=$(basename "$pkg")
+    want=$(dpkg-parsechangelog -l "$pkg/debian/changelog" -S Distribution)
+    [ "$want" = "$dist" ] || { echo "!! $name changelog targets '$want', not '$dist'"; exit 1; }
+
+    src=$results/$name/source; out=$results/$name
+    rm -rf "$out"; mkdir -p "$src"
+
+    # Launchpad rejects an orig tarball that differs from one it already has.
+    # Tarball source, in order: the target PPA > Ubuntu primary archive > tarballs/<dist> > kern-10
+    # (so kern-10 and kern-11 share one tarball) > gbp creates it.
+    # -sd/-sa depends only on whether the *target PPA* already has this orig.
+    srcname=$(dpkg-parsechangelog -l "$pkg/debian/changelog" -S Source)
+    upver=$(dpkg-parsechangelog -l "$pkg/debian/changelog" -S Version); upver=${upver#*:}; upver=${upver%-*}
+    tarballs=$root/tarballs/$dist; mkdir -p "$tarballs"
+    have_orig() { ls "$tarballs/${srcname}_${upver}.orig.tar."* >/dev/null 2>&1; }
+    # run in an image with the given PPA: print "yes" if that PPA has this upstream version,
+    # and copy its orig into tarballs/ if we don't have one yet
+    probe() {  # $1=image $2=ppa
+        docker run --rm -v "$tarballs:/out" "$1" bash -c "
+            sed -i 's/^Types: deb\$/Types: deb deb-src/' /etc/apt/sources.list.d/*.sources
+            apt-get update -qq 2>/dev/null
+            ver=\$(for f in /var/lib/apt/lists/*kernsuite*$2*Sources*; do /usr/lib/apt/apt-helper cat-file \"\$f\"; done 2>/dev/null | awk -v p=$srcname '
+                /^Package: /{pk=\$2} /^Version: /{ if (pk==p) print \$2 }' | grep -E '^([0-9]+:)?${upver}-' | head -1)
+            [ -n \"\$ver\" ] || exit 0
+            echo yes
+            if ! ls /out/${srcname}_${upver}.orig.tar.* >/dev/null 2>&1; then
+                mkdir /t && cd /t && apt-get source -qq --download-only $srcname=\$ver >/dev/null 2>&1 || true
+                cp ${srcname}_${upver}.orig.tar.* /out/ 2>/dev/null || true
+            fi
+            chown -R $(id -u):$(id -g) /out"
+    }
+    inppa=$(probe "kern-builder:$dist" "$ppa")
+    # Ubuntu's archive wins over everything except our own PPA (see ubuntu-orig)
+    if [ "$inppa" != yes ]; then
+        ubver=$("$here/ubuntu-orig" "$srcname" "$upver" "$tarballs") \
+            || { echo "!! $name: could not query Ubuntu archive for $upver orig"; exit 1; }
+        [ -n "$ubver" ] && echo "### $name: Ubuntu archive has $upver ($ubver), using its orig tarball"
+    fi
+    if ! have_orig && [ "$ppa" != kern-10 ]; then
+        docker image inspect kern-builder:noble >/dev/null 2>&1 || \
+            docker build -q --build-arg DIST=noble --build-arg PPA=kern-10 -t kern-builder:noble "$here" >/dev/null
+        probe kern-builder:noble kern-10 >/dev/null
+        have_orig && echo "### $name: orig tarball taken from kern-10"
+    fi
+    if [ "$inppa" = yes ]; then
+        srcopt=-sd; echo "### $name: $ppa already has $upver, reusing its orig (-sd)"
+        have_orig || { echo "!! $name: $ppa has $upver but its orig could not be fetched"; exit 1; }
+    elif have_orig; then
+        srcopt=-sa; echo "### $name: $upver not in $ppa yet, uploading orig from tarballs/$dist (-sa)"
+    else
+        srcopt=-sa; echo "### $name: new upstream $upver, gbp will create the orig tarball (-sa)"
+    fi
+
+    # all KERN repos tag upstream as upstream/<ver>; some gbp.conf files are stale (casacore: v%(version)s)
+    gbpopts=(--git-upstream-tag='upstream/%(version)s')
+    ls "$tarballs/${srcname}_${upver}.orig.tar."* >/dev/null 2>&1 && gbpopts+=(--git-no-pristine-tar)
+
+    echo "### $name: exporting source package"
+    (cd "$pkg" && gbp buildpackage "${gbpopts[@]}" --git-ignore-new --git-export=WC --git-export-dir="$src" \
+        --git-tarball-dir="$tarballs" \
+        --git-builder="dpkg-buildpackage -S $srcopt -d -nc -us -uc" >"$out/source.log" 2>&1) \
+        || { tail -30 "$out/source.log"; exit 1; }
+    # gbp symlinks the orig from --git-tarball-dir; make it a real file for the container
+    for f in "$src"/*.orig.tar.*; do [ -L "$f" ] && cp --remove-destination "$(readlink -f "$f")" "$f"; done
+
+    echo "### $name: building in kern-builder:$dist"
+    docker run --rm -v "$src:/src:ro" -v "$repo:/repo" -v "$out:/out" \
+        "kern-builder:$dist" build-in-container >"$out/build.log" 2>&1 \
+        || { tail -40 "$out/build.log"; echo "!! $name FAILED, full log: $out/build.log"; exit 1; }
+    # idg-cuda conflicts with idg by design; keep it out of the shared repo
+    # (tests/idg-cuda.sh installs it by hand).
+    [ "$name" = idg-cuda ] || cp "$out"/*.deb "$repo"/
+    echo "### $name: OK  (lintian: $(grep -cE '^[EW]:' "$out/lintian.txt" || true) E/W)"
+done
